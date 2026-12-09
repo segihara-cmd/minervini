@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 import time
 from pathlib import Path
@@ -63,6 +64,9 @@ def save_csv(df: pd.DataFrame, path: Path) -> None:
 
 _DEDUP_COLS = ["ticker", "securities_company", "report_date", "target_price"]
 
+# 연속 실패가 이만큼 쌓이고 성공이 하나도 없으면 Investing 차단으로 보고 중단한다.
+BLOCK_STREAK = int(os.getenv("INVESTING_BLOCK_STREAK", "5"))
+
 
 def _load_slug_map() -> dict[str, str]:
     if SLUG_CACHE_PATH.exists():
@@ -107,6 +111,7 @@ def _collect_investing_for_tickers(
 
     def _run_pass(codes: list[str], *, pass_no: int, delay: float) -> list[str]:
         still_failed: list[str] = []
+        consecutive_error = 0
         for i, code in enumerate(codes, 1):
             if delay > 0 and i > 1:
                 time.sleep(delay)
@@ -114,14 +119,25 @@ def _collect_investing_for_tickers(
                 df = _fetch_one(code)
                 if not df.empty:
                     frames.append(df)
+                    consecutive_error = 0
                 elif pass_no == 1:
                     no_data.append(code)
+                    consecutive_error = 0
                 else:
                     still_failed.append(code)
                     logger.warning("Investing %s — 데이터 없음 (pass %d)", code, pass_no)
             except Exception as exc:
                 still_failed.append(code)
+                consecutive_error += 1
                 logger.warning("Investing %s 실패 (pass %d): %s", code, pass_no, exc)
+                if consecutive_error >= BLOCK_STREAK and not frames:
+                    logger.warning(
+                        "Investing 연속 오류 %d회 — 차단으로 판단해 수집 중단 (%d/%d)",
+                        consecutive_error,
+                        i - 1,
+                        len(codes),
+                    )
+                    break
             if pass_no == 1 and (i % 25 == 0 or i == len(codes)):
                 rows = sum(len(f) for f in frames)
                 logger.info(
@@ -138,30 +154,51 @@ def _collect_investing_for_tickers(
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
         parallel_failed: list[str] = []
+        done = 0
+        consecutive_error = 0
+        blocked = False
         with ThreadPoolExecutor(max_workers=parallel_workers) as pool:
-            futures = {pool.submit(_fetch_one, code): code for code in pending}
-            done = 0
-            for fut in as_completed(futures):
-                code = futures[fut]
-                done += 1
-                try:
-                    df = fut.result()
-                    if not df.empty:
-                        frames.append(df)
-                    else:
-                        no_data.append(code)
-                except Exception as exc:
-                    parallel_failed.append(code)
-                    logger.warning("Investing %s 실패 (parallel): %s", code, exc)
-                if done % 25 == 0 or done == len(pending):
-                    rows = sum(len(f) for f in frames)
-                    logger.info(
-                        "Investing 병렬 %d/%d (누적 %d건, 오류 %d)",
+            # 전 종목을 한꺼번에 던지지 않고 병렬 폭 단위로 진행해야
+            # 차단(403) 시 남은 종목을 즉시 포기할 수 있다.
+            for start in range(0, len(pending), parallel_workers):
+                chunk = pending[start:start + parallel_workers]
+                futures = {pool.submit(_fetch_one, code): code for code in chunk}
+                for fut in as_completed(futures):
+                    code = futures[fut]
+                    done += 1
+                    try:
+                        df = fut.result()
+                        if not df.empty:
+                            frames.append(df)
+                            consecutive_error = 0
+                        else:
+                            no_data.append(code)
+                            consecutive_error = 0
+                    except Exception as exc:
+                        parallel_failed.append(code)
+                        consecutive_error += 1
+                        logger.warning("Investing %s 실패 (parallel): %s", code, exc)
+                    if done % 25 == 0 or done == len(pending):
+                        rows = sum(len(f) for f in frames)
+                        logger.info(
+                            "Investing 병렬 %d/%d (누적 %d건, 오류 %d)",
+                            done,
+                            len(pending),
+                            rows,
+                            len(parallel_failed),
+                        )
+                if consecutive_error >= BLOCK_STREAK and not frames:
+                    blocked = True
+                    logger.warning(
+                        "Investing 연속 오류 %d회 — 차단으로 판단해 수집 중단 (%d/%d, %d종목 미시도)",
+                        consecutive_error,
                         done,
                         len(pending),
-                        rows,
-                        len(parallel_failed),
+                        len(pending) - done,
                     )
+                    break
+        if blocked:
+            logger.warning("Investing 차단 상태 — 기존 캐시 목표가를 유지합니다")
         failed_error = parallel_failed
     else:
         failed_error = _run_pass(pending, pass_no=1, delay=0.0)
@@ -219,6 +256,7 @@ def run(
     skip_etf: bool = False,
     refresh_industry_cache: bool = False,
     investing_parallel: int = 0,
+    collect_missing: bool = True,
     return_meta: bool = False,
 ):
     months = months or SECTOR_ANALYSIS_MONTHS
@@ -270,9 +308,16 @@ def run(
         logger.info("Investing 캐시 로드: %d건", len(investing_df))
         existing = set(investing_df["ticker"].astype(str))
         missing = [t for t in tickers if normalize_ticker_code(t) not in existing]
-        if missing:
+        if missing and not collect_missing:
+            logger.info(
+                "캐시에 없는 종목 %d개 — Investing 수집 생략 (차단 환경)",
+                len(missing),
+            )
+        elif missing:
             logger.info("캐시에 없는 종목 %d개 추가 수집…", len(missing))
-            new_df = _collect_investing_for_tickers(missing, name_map, months)
+            new_df = _collect_investing_for_tickers(
+                missing, name_map, months, parallel_workers=investing_parallel
+            )
             if not new_df.empty:
                 investing_df = pd.concat([investing_df, new_df], ignore_index=True)
                 investing_df = investing_df.drop_duplicates(
@@ -387,6 +432,11 @@ def main() -> None:
         action="store_true",
         help="Investing 재수집 생략 (캐시만 사용)",
     )
+    parser.add_argument(
+        "--skip-investing",
+        action="store_true",
+        help="Investing 수집을 전면 생략 (차단된 클라우드 러너용, 현재가만 갱신)",
+    )
     parser.add_argument("--skip-etf", action="store_true", help="ETF 구성·지표 생략")
     parser.add_argument(
         "--refresh-industry-cache",
@@ -400,10 +450,11 @@ def main() -> None:
         per_sector=args.per_sector,
         refresh_etf_cache=args.refresh_etf_cache,
         top_gap=args.top_gap,
-        from_cache=args.from_cache or refresh_investing,
+        from_cache=args.from_cache or refresh_investing or args.skip_investing,
         refresh_investing=refresh_investing,
         skip_etf=args.skip_etf,
         refresh_industry_cache=args.refresh_industry_cache,
+        collect_missing=not args.skip_investing,
     )
 
 

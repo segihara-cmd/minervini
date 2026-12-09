@@ -89,7 +89,7 @@ function buildRow(row, rank) {
   </tr>`;
 }
 
-const COLS = ['#', '산업', '종목명', '괴리율%', '목표가변동', '현재가', '최근목표가', '증권사', '발표일', '건수(6M)'];
+const COLS = () => ['#', '산업', '종목명', '괴리율%', '목표가변동', '현재가', '최근목표가', '증권사', '발표일', `건수(${windowMonths}M)`];
 const DATE_COL = 8;
 
 function parseSortValue(text, col) {
@@ -120,7 +120,7 @@ function compareSortValues(a, b, col) {
 }
 
 function buildTable(rows) {
-  const th = COLS.map((c, i) =>
+  const th = COLS().map((c, i) =>
     `<th onclick="sortTable(${i})" style="padding:8px 10px;text-align:right;background:#1e293b;color:#94a3b8;font-size:.75rem;border-bottom:2px solid #334155;white-space:nowrap;cursor:pointer;user-select:none">${c} <span style="opacity:.5;font-size:.7rem">⇅</span></th>`
   ).join('');
   const body = rows.length
@@ -129,15 +129,25 @@ function buildTable(rows) {
   return `<table><thead><tr>${th}</tr></thead><tbody>${body}</tbody></table>`;
 }
 
+let windowMonths = 6;
+
 function renderGap(data) {
-  const mode = data._live ? '실시간 (Investing+네이버)' : '스냅샷 (CI)';
+  windowMonths = Number(data.windowMonths) || 6;
+  let mode;
+  if (data.priceSource === 'naver' && data.snapshotAt) {
+    mode = `목표가 스냅샷(${String(data.snapshotAt).replace(' KST', '')}) + 현재가 실시간`;
+  } else if (data._live) {
+    mode = '실시간 (Investing+네이버)';
+  } else {
+    mode = '스냅샷 (CI)';
+  }
   let extra = '';
   if (data._live) {
     if (data.refreshedTickers != null && data.refreshedTickers > 0) {
-      extra = ` · Investing 목표가 ${data.refreshedTickers}/${data.totalTargets || '?'}종목 갱신`;
+      extra += ` · Investing 목표가 ${data.refreshedTickers}/${data.totalTargets || '?'}종목 갱신`;
     }
     if (data.pricesRefreshed != null) {
-      extra += ` · 현재가 ${data.pricesRefreshed}종목`;
+      extra += ` · 현재가 ${data.pricesRefreshed}/${data.totalTargets || data.count}종목 반영`;
     }
   }
   document.getElementById('updated').textContent =
@@ -146,9 +156,9 @@ function renderGap(data) {
     <div class="info-bar">
       <div>
         <span class="badge">${data.count}종목</span>
-        &nbsp; Investing.com 해외 목표가 · 네이버 현재가 · 괴리율 = (목표−현재)/현재
+        &nbsp; Investing.com 해외 목표가(최근 ${windowMonths}개월) · 네이버 현재가 · 괴리율 = (목표−현재)/현재
         &nbsp;|&nbsp; * = 타 기관 목표 대비
-        ${data._live ? '&nbsp;|&nbsp; <b style="color:#2563eb">새로고침 시 목표가·현재가 재수집</b>' : ''}
+        ${data._live ? '&nbsp;|&nbsp; <b style="color:#2563eb">새로고침 시 현재가 실시간 갱신</b>' : ''}
       </div>
       <div style="font-size:.78rem;color:#475569">괴리율 높은 순 · Top ${data.count}</div>
     </div>

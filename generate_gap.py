@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import sys
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -26,6 +27,9 @@ TOP_N = 100
 DOCS = ROOT / "docs"
 OUTPUT_JSON = DOCS / "gap.json"
 OUTPUT_HTML = DOCS / "gap.html"
+# Vercel 함수(/api/gap)가 읽는 스냅샷 사본. 함수 번들에 확실히 포함되도록 api/ 안에 둔다.
+API_DATA_DIR = ROOT / "api" / "data"
+OUTPUT_API_JSON = API_DATA_DIR / "gap.json"
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 logger = logging.getLogger("generate_gap")
@@ -116,7 +120,7 @@ tr:hover td{{filter:brightness(.96)}}
   <div class="loading-box"><div class="spinner"></div><p>괴리율 데이터 수집 중 (실시간 API, 최대 3분)</p></div>
 </div>
 <div class="footer">Investing.com 해외 목표가 · 네이버 현재가 · 새로고침 시 실시간 갱신 · 투자 권유 아님</div>
-<script src="gap-app.js?v=20260702-investing-live"></script>
+<script src="gap-app.js?v=20261209-snapshot"></script>
 </body>
 </html>"""
 
@@ -126,6 +130,12 @@ def main() -> None:
     logger.info("[%s KST] gap Top %d 생성 (Investing+네이버)", now.strftime("%Y-%m-%d %H:%M"), TOP_N)
 
     skip_refresh = "--no-refresh" in sys.argv
+    # GitHub Actions 러너는 클라우드 IP라 Investing이 403을 준다. 재수집을 시도하면
+    # 종목마다 백오프하며 수십 분을 타므로 CI에서는 자동으로 캐시 기반으로 돈다.
+    in_ci = os.getenv("GITHUB_ACTIONS", "").lower() in ("1", "true")
+    skip_investing = "--skip-investing" in sys.argv or (in_ci and "--refresh" not in sys.argv)
+    if skip_investing and "--skip-investing" not in sys.argv:
+        logger.info("GitHub Actions 환경 — Investing 재수집 생략 (캐시 목표가 + 네이버 현재가)")
     parallel = 4 if "--fast" in sys.argv else 0
 
     if skip_refresh:
@@ -144,20 +154,26 @@ def main() -> None:
     else:
         from pipeline.gap_dashboard import build_gap_payload
 
+        # --skip-investing: Investing 재수집 없이 캐시 목표가 + 네이버 현재가만 갱신.
+        # 클라우드 IP(GitHub Actions/Vercel)는 Investing이 403으로 막으므로 CI 기본값.
         payload = build_gap_payload(
             top_n=TOP_N,
-            refresh_investing=True,
+            refresh_investing=not skip_investing,
             investing_parallel=parallel,
+            collect_missing=not skip_investing,
         )
-        del payload["_live"]
+        payload.pop("_live", None)
+        payload["source"] = "snapshot"
         rows = payload["rows"]
 
     DOCS.mkdir(parents=True, exist_ok=True)
-    OUTPUT_JSON.write_text(
-        json.dumps(payload, ensure_ascii=False, allow_nan=False), encoding="utf-8"
-    )
+    API_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    body = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+    OUTPUT_JSON.write_text(body, encoding="utf-8")
+    OUTPUT_API_JSON.write_text(body, encoding="utf-8")
     OUTPUT_HTML.write_text(build_shell_html(), encoding="utf-8")
     logger.info("[OK] %s (%d rows)", OUTPUT_JSON, len(rows))
+    logger.info("[OK] %s", OUTPUT_API_JSON)
     logger.info("[OK] %s", OUTPUT_HTML)
 
 

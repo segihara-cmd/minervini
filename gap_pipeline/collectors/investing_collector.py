@@ -141,6 +141,8 @@ class InvestingCollector(BaseCollector):
         self._slug_cache: dict[str, str] = self._load_slug_cache()
         self._slug_cache.update(KNOWN_SLUGS)
         self._consecutive_403 = 0
+        # 클라우드 IP처럼 차단된 환경에서는 남은 종목을 계속 시도하지 않는다.
+        self._blocked = False
 
     def _load_slug_cache(self) -> dict[str, str]:
         if SLUG_CACHE_PATH.exists():
@@ -175,6 +177,8 @@ class InvestingCollector(BaseCollector):
 
     def _fetch(self, url: str) -> str:
         """403 차단 시 지수 백오프 후 재시도; 반복 차단이면 예외."""
+        if self._blocked:
+            raise RuntimeError("Investing 403 차단 상태 — 재수집 생략")
         last_exc: Exception | None = None
         max_attempts = max(1, INVESTING_403_MAX_RETRIES)
         for attempt in range(1, max_attempts + 1):
@@ -182,6 +186,14 @@ class InvestingCollector(BaseCollector):
             try:
                 r = curl_requests.get(url, impersonate="chrome", timeout=30)
                 if r.status_code == 403:
+                    self._consecutive_403 += 1
+                    if self._consecutive_403 >= max(1, INVESTING_403_COOLDOWN_AFTER):
+                        # 연속 403은 IP 차단이다. 대기·재시도해도 풀리지 않으므로
+                        # 러너가 몇 시간을 태우지 않도록 즉시 차단 상태로 전환한다.
+                        self._blocked = True
+                        raise RuntimeError(
+                            f"Investing 403 연속 {self._consecutive_403}회 — 차단으로 판단해 중단"
+                        )
                     wait = min(
                         INVESTING_403_BACKOFF_BASE * (2 ** (attempt - 1)),
                         180.0,
