@@ -12,21 +12,24 @@ from datetime import datetime, timedelta
 
 import pandas as pd
 
+from collectors.krx_listing import load_krx_listing
+
 logger = logging.getLogger(__name__)
 
 
 def load_krx_universe_fdr() -> pd.DataFrame:
     """
-    FinanceDataReader KRX 상장 종목 목록.
+    KRX 상장 종목 목록 (FinanceDataReader + 장중 404 폴백).
 
     Returns
     -------
     pd.DataFrame
         ticker, stock_name, market
     """
-    import FinanceDataReader as fdr
+    listing = load_krx_listing("KRX")
+    if listing.empty:
+        return pd.DataFrame(columns=["ticker", "stock_name", "market"])
 
-    listing = fdr.StockListing("KRX")
     df = pd.DataFrame(
         {
             "ticker": listing["Code"].astype(str).str.zfill(6),
@@ -87,5 +90,12 @@ def load_krx_universe(prefer: str | None = None) -> pd.DataFrame:
         logger.warning("PyKRX 실패 — FinanceDataReader로 대체")
 
     df = load_krx_universe_fdr()
+    if df.empty:
+        pykrx_df = load_krx_universe_pykrx()
+        if pykrx_df is not None and not pykrx_df.empty:
+            logger.warning("FinanceDataReader 목록 없음 — PyKRX로 대체")
+            return pykrx_df
+        logger.warning("유니버스 확보 실패 — 빈 목록으로 진행")
+        return df
     logger.info("유니버스: FinanceDataReader %d종목", len(df))
     return df

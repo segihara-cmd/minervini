@@ -4,6 +4,7 @@ generate_screener.py
 Colab 노트북 기반으로 이동평균 정배열 조건 + 보조지표 계산 후 테이블 출력
 """
 import json
+import sys
 import time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -303,8 +304,23 @@ if __name__ == '__main__':
 
     etf_list = fetch_etf_list(min_volume=300_000)
     if not etf_list:
-        print('ETF list empty - exit')
-        exit(1)
+        # 장 시작 전(거래량 0)·휴장일·네이버 API 일시 장애 → 실패시키지 않고 기존 데이터 유지
+        print('[WARN] ETF 목록 0건 (장 시작 전·휴장일 가능) — 기존 스크리너 데이터 유지, 갱신 건너뜀')
+        screener_json = OUTPUT.parent / 'screener.json'
+        if screener_json.exists():
+            print(f'[SKIP] 기존 {screener_json.name} 유지')
+        else:
+            OUTPUT.parent.mkdir(parents=True, exist_ok=True)
+            OUTPUT.write_text(build_shell_html(), encoding='utf-8')
+            screener_json.write_text(
+                json.dumps(
+                    {'updated': now.strftime('%Y-%m-%d %H:%M KST'), 'count': 0, 'rows': []},
+                    ensure_ascii=False,
+                ),
+                encoding='utf-8',
+            )
+            print(f'[SKIP] 기존 데이터 없음 — 빈 결과로 생성: {OUTPUT}')
+        sys.exit(0)
 
     result_df = screen_etfs(etf_list)
     print(f'\n[OK] Minervini passed: {len(result_df)}')

@@ -18,6 +18,7 @@ import pandas as pd
 import requests
 from bs4 import BeautifulSoup
 
+from collectors.krx_listing import load_krx_listing
 from config.settings import RAW_DIR, REQUEST_DELAY_SECONDS
 from utils.ticker import normalize_ticker_code
 
@@ -183,14 +184,23 @@ def build_industry_cache(force_refresh: bool = False) -> dict:
 
 
 def _load_fdr_amounts() -> tuple[dict[str, float], dict[str, str], dict[str, str]]:
-    import FinanceDataReader as fdr
+    """
+    종목코드별 거래대금·종목명·시장.
 
-    listing = fdr.StockListing("KRX")
-    listing["Code"] = listing["Code"].astype(str).map(normalize_ticker_code)
+    fdr.StockListing("KRX")는 장중에 당일 미러 CSV가 없으면 404로 죽으므로
+    load_krx_listing()의 폴백 체인(미러 최신일 → 네이버)을 사용합니다.
+    확보 실패 시 빈 dict — 호출부는 네이버 업종 페이지 거래대금으로 순위를 냅니다.
+    """
+    listing = load_krx_listing("KRX")
+    if listing.empty:
+        logger.warning("거래대금 목록 없음 — 네이버 업종 페이지 값으로 대체")
+        return {}, {}, {}
+
+    codes = listing["Code"].astype(str).map(normalize_ticker_code)
     amounts = pd.to_numeric(listing.get("Amount"), errors="coerce").fillna(0)
-    amount_map = dict(zip(listing["Code"], amounts))
-    name_map = dict(zip(listing["Code"], listing["Name"].astype(str)))
-    market_map = dict(zip(listing["Code"], listing["Market"].astype(str)))
+    amount_map = dict(zip(codes, amounts))
+    name_map = dict(zip(codes, listing["Name"].astype(str)))
+    market_map = dict(zip(codes, listing["Market"].astype(str)))
     return amount_map, name_map, market_map
 
 
@@ -244,17 +254,15 @@ def select_leaders_by_trading_amount(
     df = pd.DataFrame(rows)
     # 시가총액 보조 컬럼
     try:
-        import FinanceDataReader as fdr
-
-        listing = fdr.StockListing("KRX")
-        listing["Code"] = listing["Code"].astype(str).map(normalize_ticker_code)
-        cap = dict(
-            zip(
-                listing["Code"],
-                pd.to_numeric(listing.get("Marcap"), errors="coerce"),
+        listing = load_krx_listing("KRX")
+        if not listing.empty:
+            cap = dict(
+                zip(
+                    listing["Code"].astype(str).map(normalize_ticker_code),
+                    pd.to_numeric(listing.get("Marcap"), errors="coerce"),
+                )
             )
-        )
-        df["marcap"] = df["ticker"].map(cap)
+            df["marcap"] = df["ticker"].map(cap)
     except Exception:
         pass
 
